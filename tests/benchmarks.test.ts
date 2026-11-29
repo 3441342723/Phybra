@@ -65,15 +65,11 @@ describe('P5.2 基准题 · 平抛与斜抛', () => {
     close(answer(sol, 'land_range').value, 9.6);
     close(answer(sol, 'apex_t').value, 0.6);
     close(answer(sol, 'apex_h').value, 1.8);
-    // 多解断言见下方 it.fails：当前求解器只返回上升段时刻（缺陷）。
-  });
-
-  // 已知缺陷（关联 BUG-03）：at_height 命中两个时刻时只返回上升段解，
-  // 违反 PLAN“多解时列出所有解及各自成立条件”。修复后反转此用例。
-  it.fails('B06-defect 下降段时刻缺失（多解未完整列出）', () => {
-    const sol = ok(solve(projectile({ y: 0, vx: 8, vy: 6, g: 10, asks: [makeAsk('landing'), makeAsk('apex'), makeAsk('at_height', { y: 1 })] })));
-    const heightAnswers = sol.answers.filter((a) => a.label.includes('1 m') || a.label.includes('1m'));
-    expect(heightAnswers.length).toBeGreaterThanOrEqual(2);
+    // DEF-051 核验为误报：求解器以 value + others 返回两解，UI 渲染其余解
+    const multi = sol.answers.find((a) => a.label.includes('1 m'));
+    expect(multi?.value).toBe(0.2);
+    expect(multi?.others?.map((o) => o.value)).toEqual([1]);
+    expect(multi?.note).toContain('多解');
   });
 
   // B07 题面：从 45 m 高处以 4 m/s 平抛，g=10。求落地时间与水平距离。
@@ -275,10 +271,12 @@ describe('P5.2 基准题 · 单位与错误条件', () => {
     expect(outOfRange.ok).toBe(false);
   });
 
-  // 已知缺陷（关联 BUG-01/BUG-03）：匀加速物体被问“何时停止”，求解器未报矛盾，
-  // 而是静默改答端点时间，违反 PLAN“明确提示矛盾”。修复后反转此用例。
-  it.fails('B21a-defect 加速物体询问停止时间应报矛盾', () => {
+  // DEF-052 已修复：rest ask 在不会停止的运动中返回 null + 矛盾提示
+  it('B21a 匀加速物体询问停止 → 矛盾提示', () => {
     const conflict = solve(kin({ v0: 10, accel: 2, length: 400, asks: [makeAsk('rest')] }));
-    expect(conflict.ok).toBe(false);
+    expect(conflict.ok).toBe(true);
+    const rest = conflict.ok ? conflict.solution.answers.find((a) => a.id === 'rest_t') : null;
+    expect(rest?.value).toBeNull();
+    expect(rest?.note ?? '').toContain('矛盾');
   });
 });

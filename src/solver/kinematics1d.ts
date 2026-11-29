@@ -88,6 +88,11 @@ export const kinematicsTemplate: Template = {
         substitution: `t=${latexNum(restEvent.t)}\\ \\mathrm{s}`,
         note: aGiven !== null ? '加速度仍由外部给定，之后可能反向运动' : '摩擦力消失，物体保持静止',
       });
+    } else if (scene.asks.some((a) => a.kind === 'rest')) {
+      answers.push({
+        id: 'rest_t', label: '速度为零的时刻', value: null, unit: 's',
+        note: '运动过程中速度未为零：加速度与速度同向（或先到达端点），该待求与运动矛盾',
+      });
     }
     const endEvent = track.events.find((e) => e.kind === 'end_of_support');
     if (endEvent) {

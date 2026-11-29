@@ -168,8 +168,8 @@
 | 场景边界检查较浅 | `src/state/persist.ts:9` 的 `isScene` 主要检查版本、集合及 `typeof bindings`；`src/model/validate.ts:14` 接收的是已声明为 `Scene` 的对象 | BUG-01 构造损坏本地数据及 JSON，检查拒绝、提示和原场景保护 | 源码可见，运行影响待复现 |
 | AI 响应结构未完整检查 | `src/ai/client.ts:32` 解析响应后仅检查 `scene`，然后断言为 `SceneDraft` | BUG-01/BUG-06 模拟缺少数组、错误字段和悬空引用 | 源码可见，运行影响待复现 |
 | 复合编辑绕过分量绑定 | 原实现只处理精确路径，画布存在整对象位置/速度写入；现已由 `withField`/`withFields` 收集并原子处理分量提议 | BUG-02 已补单元与浏览器回归，见 DEF-003 | 已修复并通过本轮复验，待 Q 独立关闭 |
-| 抛体 at_height 多解不完整（DEF-004） | P5.2 基准题 B06：y=1 m 命中两个时刻（t=0.2/1.0），求解器仅返回上升段 t=0.2，违反“多解列出所有解” | BUG-03 定位抛体多解收集逻辑并补回归；用例 `tests/benchmarks.test.ts` B06-defect（it.fails 固定） | 已复现，待修复 |
-| 矛盾 ask 未提示（DEF-005） | P5.2 基准题 B21a：匀加速物体被问“何时停止”，求解器未报矛盾，静默改答端点时间 | BUG-01/BUG-03 明确矛盾判定与提示路径；用例 B21a-defect（it.fails 固定） | 已复现，待修复 |
+| 抛体 at_height 多解不完整（DEF-051） | P5.2 基准题 B06 初判缺下降段解；复核发现求解器以 `Answer.others` 返回两解（value=0.2 + others=[1.0] + 多解 note），`ResultPanel` 已渲染其余解 | 无需修复；基准题断言已改为校验 `others`，供人工核对的 README B06 行保留两解 | **误报关闭**（sssgg123123415，2026-11-29） |
+| 矛盾 ask 未提示（DEF-052） | P5.2 基准题 B21a：匀加速物体被问“何时停止”，求解器静默忽略该 ask | `kinematics1d.ts` 与 `multiTrack.ts` 在 ask rest 而无 rest 事件时输出 `rest_t=null` + 矛盾提示；基准题 B21a 反转为通过断言 | **已修复**（sssgg123123415，2026-11-29；全套 520 项、typecheck 通过），待 Q 复验 |
 
 以上不是完整缺陷清单；除已登记复验结果的条目外，未复现前不填写“已确认”或“已修复”。
 
