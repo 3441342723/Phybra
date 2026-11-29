@@ -165,7 +165,7 @@
 
 | 线索 | 已核实的源码事实 | 下一步 | 当前状态 |
 |---|---|---|---|
-| 场景边界检查较浅 | `src/state/persist.ts:9` 的 `isScene` 主要检查版本、集合及 `typeof bindings`；`src/model/validate.ts:14` 接收的是已声明为 `Scene` 的对象 | BUG-01 构造损坏本地数据及 JSON，检查拒绝、提示和原场景保护 | 源码可见，运行影响待复现 |
+| 场景边界检查较浅 | 原 `isScene` 连 `bindings:null` 都放行；`validateScene` 不查重复 ID、悬空引用、幽灵绑定参数、非法绑定路径和非有限数值 | BUG-01：`isScene` 拒绝 bindings:null；`validateScene` 增数据完整性校验；`tests/bug01-data-entry.test.ts` 16 项覆盖各损坏入口 | 已修复（sssgg123123415，2026-11-29），待 Q 独立关闭 |
 | AI 响应结构未完整检查 | `src/ai/client.ts:32` 解析响应后仅检查 `scene`，然后断言为 `SceneDraft` | BUG-01/BUG-06 模拟缺少数组、错误字段和悬空引用 | 源码可见，运行影响待复现 |
 | 复合编辑绕过分量绑定 | 原实现只处理精确路径，画布存在整对象位置/速度写入；现已由 `withField`/`withFields` 收集并原子处理分量提议 | BUG-02 已补单元与浏览器回归，见 DEF-003 | 已修复并通过本轮复验，待 Q 独立关闭 |
 | 抛体 at_height 多解不完整（DEF-051） | P5.2 基准题 B06 初判缺下降段解；复核发现求解器以 `Answer.others` 返回两解（value=0.2 + others=[1.0] + 多解 note），`ResultPanel` 已渲染其余解 | 无需修复；基准题断言已改为校验 `others`，供人工核对的 README B06 行保留两解 | **误报关闭**（sssgg123123415，2026-11-29） |
