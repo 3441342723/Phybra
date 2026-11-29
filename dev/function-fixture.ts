@@ -4,7 +4,7 @@
 import { handler } from '../functions/handler.ts';
 import { CloudAgentsError } from '../functions/cloud-agents.mjs';
 import { createVerificationCloud } from './verification-cloud.ts';
-import { MemoryQuotaStore, RateLimiter } from '../functions/rate-limit.ts';
+import { MemoryQuotaStore, RateLimiter, StorageQuotaStore } from '../functions/rate-limit.ts';
 
 const VALID_DRAFT = {
   source: {},
@@ -362,29 +362,40 @@ function postFrom(ip: string, body: unknown) {
 }
 
 const clock = { now: 1_000_000 };
-const limiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 10_000, dailyPerIp: 3, dailyGlobal: 5 }, () => clock.now);
+const limiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 10_000, dailyPerIp: 3, dailyGlobal: 5, maxConcurrentPerIp: 2, maxConcurrentGlobal: 10, activeTtlMs: 900_000 }, () => clock.now);
 const limitedDeps = { ...depsFor(fakeClient(VALID_DRAFT)), limiter };
+
+async function releaseOf(resp: Response) {
+  const json = await resp.clone().json();
+  if (typeof json?.jobId === 'string') await limiter.releaseJob(json.jobId);
+  return json;
+}
 
 const first = await handler(postFrom('203.0.113.7', { text: '斜面 A1' }), limitedDeps);
 check('限流：首次请求放行', first.status === 202);
+await releaseOf(first);
 const tooSoon = await handler(postFrom('203.0.113.7', { text: '斜面 A2' }), limitedDeps);
 check('限流：同 IP 间隔过短返回 429 rate_limited', tooSoon.status === 429 && (await tooSoon.json()).error === 'rate_limited');
 
 clock.now += 10_000;
 const second = await handler(postFrom('203.0.113.7', { text: '斜面 A3' }), limitedDeps);
 check('限流：间隔满足后放行', second.status === 202);
+await releaseOf(second);
 clock.now += 10_000;
 const third = await handler(postFrom('203.0.113.7', { text: '斜面 A4' }), limitedDeps);
-check('限流：第 3 次仍在每日额度内', third.status === 202);
+check('限流：第 3 次仍在每日额度内', third.status === 202, `status=${third.status} body=${JSON.stringify(await third.clone().json())}`);
+await releaseOf(third);
 clock.now += 10_000;
 const fourth = await handler(postFrom('203.0.113.7', { text: '斜面 A5' }), limitedDeps);
-check('限流：超过单 IP 每日额度返回 429 quota_exceeded', fourth.status === 429 && (await fourth.json()).error === 'quota_exceeded');
+check('限流：超过单 IP 每日额度返回 429 quota_exceeded', fourth.status === 429 && (await fourth.clone().json()).error === "quota_exceeded", `status=${fourth.status} body=${JSON.stringify(await fourth.json())}`);
 
 clock.now += 10_000;
 const otherIp1 = await handler(postFrom('198.51.100.9', { text: '斜面 B1' }), limitedDeps);
 clock.now += 10_000;
 const otherIp2 = await handler(postFrom('198.51.100.10', { text: '斜面 B2' }), limitedDeps);
 check('限流：其他 IP 在全局额度内放行', otherIp1.status === 202 && otherIp2.status === 202);
+await releaseOf(otherIp1);
+await releaseOf(otherIp2);
 clock.now += 10_000;
 const globalCap = await handler(postFrom('198.51.100.11', { text: '斜面 C1' }), limitedDeps);
 check('限流：超过全局每日额度返回 429 quota_exceeded', globalCap.status === 429 && (await globalCap.json()).error === 'quota_exceeded');
@@ -394,7 +405,7 @@ check('限流：健康检查不受限流影响', healthUnlimited.status === 200)
 
 // fingerprint 续取不重复扣额度
 const resumeClock = { now: 3_000_000 };
-const resumeLimiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 0, dailyPerIp: 5, dailyGlobal: 10 }, () => resumeClock.now);
+const resumeLimiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 0, dailyPerIp: 5, dailyGlobal: 10, maxConcurrentPerIp: 2, maxConcurrentGlobal: 10, activeTtlMs: 900_000 }, () => resumeClock.now);
 const resumeDeps = { ...depsFor(fakeClient(VALID_DRAFT)), limiter: resumeLimiter };
 const resumeFirst = await handler(postFrom('203.0.113.30', { text: '同一题面' }), resumeDeps);
 const resumeAgain = await handler(postFrom('203.0.113.30', { text: '同一题面' }), resumeDeps);
@@ -404,14 +415,85 @@ check('限流：fingerprint 续取不重复扣额度', resumeFirst.status === 20
 
 // peek：续取/轮询只查额度不计数
 const peekClock = { now: 2_000_000 };
-const peekLimiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 0, dailyPerIp: 1, dailyGlobal: 10 }, () => peekClock.now);
+const peekLimiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 0, dailyPerIp: 1, dailyGlobal: 10, maxConcurrentPerIp: 2, maxConcurrentGlobal: 10, activeTtlMs: 900_000 }, () => peekClock.now);
 const peekReq = postFrom('203.0.113.20', { text: '斜面' });
 await peekLimiter.peek(peekReq);
 await peekLimiter.peek(peekReq);
-await peekLimiter.check(peekReq);
+await peekLimiter.check(peekReq, 'job-peek');
 let peekExceeded = false;
 try { await peekLimiter.peek(peekReq); } catch (error) { peekExceeded = (error as { code?: string }).code === 'quota_exceeded'; }
 check('限流：peek 不消耗额度，额度耗尽后 peek 拒绝续取', peekExceeded);
+await peekLimiter.releaseJob('job-peek');
+
+// --- P4.3 StorageQuotaStore：跨实例持久化 + 并发计数 ---
+
+function fakeStorageAdapter() {
+  const objects = new Map<string, Uint8Array>();
+  return {
+    get: async (path: string) => {
+      const buf = objects.get(path);
+      return buf ? JSON.parse(new TextDecoder().decode(buf)) : null;
+    },
+    put: async (path: string, bytes: Uint8Array) => {
+      objects.set(path, bytes);
+      return { ok: true };
+    },
+  };
+}
+
+const storeClock = { now: 5_000_000 };
+const storageConfig = { minIntervalMs: 0, dailyPerIp: 100, dailyGlobal: 1000, maxConcurrentPerIp: 2, maxConcurrentGlobal: 3, activeTtlMs: 60_000 };
+// 两个“实例”必须共享同一个存储，才能验证跨实例一致性
+const sharedAdapter = fakeStorageAdapter();
+const storageStoreB = new StorageQuotaStore(sharedAdapter, () => storeClock.now);
+const storageA = new RateLimiter(new StorageQuotaStore(sharedAdapter, () => storeClock.now), storageConfig, () => storeClock.now);
+const storageB = new RateLimiter(storageStoreB, storageConfig, () => storeClock.now);
+
+const s1 = await storageA.check(postFrom('203.0.113.40', { text: '持久化 1' }), 'job-s1');
+check('限流：Storage 存储首次受理', s1 === undefined);
+const s2 = await storageB.check(postFrom('203.0.113.40', { text: '持久化 2' }), 'job-s2');
+check('限流：Storage 跨实例计数（第二个实例看到第一个的额度）', s2 === undefined);
+
+const gateB = new Request('http://site/functions/v1/app/interpret', {
+  method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.40' }, body: '{}',
+});
+let concurrencyBlocked = false;
+try { await storageB.gate(gateB); } catch (error) { concurrencyBlocked = (error as { code?: string }).code === 'rate_limited'; }
+check('限流：同 IP 并发数达到上限后 gate 拒绝', concurrencyBlocked);
+
+const gateOther = new Request('http://site/functions/v1/app/interpret', {
+  method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.40' }, body: '{}',
+});
+const otherSlot1 = await storageB.check(gateOther, 'job-s3');
+check('限流：其他 IP 并发槽不受影响', otherSlot1 === undefined);
+let globalConcurrencyBlocked = false;
+try {
+  await storageStoreB.acquireActive('2020-01-01', 'job-s4', '198.51.100.41', storeClock.now);
+  await storageStoreB.acquireActive('2020-01-01', 'job-s5', '198.51.100.42', storeClock.now + 1);
+  await storageB.gate(new Request('http://site/functions/v1/app/interpret', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-forwarded-for': '198.51.100.43' }, body: '{}',
+  }));
+} catch (error) { globalConcurrencyBlocked = (error as { code?: string }).code === 'rate_limited'; }
+check('限流：全局并发数达到上限后 gate 拒绝', globalConcurrencyBlocked);
+
+// 清理测试注入的并发占位，避免影响后续用例
+await storageStoreB.releaseJob('job-s4');
+await storageStoreB.releaseJob('job-s5');
+
+await storageB.releaseJob('job-s1');
+let afterRelease: void;
+let releaseThrew: string | null = null;
+try { afterRelease = await storageA.gate(postFrom('203.0.113.40', { text: '持久化 3' })); }
+catch (error) { releaseThrew = (error as { code?: string }).code ?? 'unknown'; }
+check('限流：释放并发槽后 gate 放行', releaseThrew === null && afterRelease === undefined, `threw=${releaseThrew}`);
+
+storeClock.now += 120_000;
+let afterTtl: void;
+let ttlThrew: string | null = null;
+try { afterTtl = await storageA.gate(gateB); }
+catch (error) { ttlThrew = (error as { code?: string }).code ?? 'unknown'; }
+check('限流：超时未完成的任务被 TTL 清理', ttlThrew === null && afterTtl === undefined, `threw=${ttlThrew}`);
+
 
 // --- 日志安全：只允许计数、资源 ID、错误码与诊断字段 ---
 

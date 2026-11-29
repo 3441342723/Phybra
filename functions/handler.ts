@@ -2,7 +2,7 @@ import { CloudAgentsError, createCloudAgentsClient } from './cloud-agents.mjs';
 import { CLOUD_API_ORIGIN, CLOUD_REQUEST_TIMEOUT_MS, InterpretError, startInterpret, interpretResult, parseInterpretInput } from './interpret.ts';
 import { createQwenProvider, type QwenProvider } from './qwen.ts';
 import { SCENE_CONTRACT_HEADER, SCENE_CONTRACT_REVISION } from './scene-contract.ts';
-import { configFromEnv, MemoryQuotaStore, RateLimiter } from './rate-limit.ts';
+import { configFromEnv, RateLimiter, StorageQuotaStore } from './rate-limit.ts';
 
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 
@@ -37,7 +37,12 @@ const liveDeps: HandlerDeps = {
       },
     },
   }),
-  limiter: new RateLimiter(new MemoryQuotaStore(), configFromEnv()),
+  limiter: new RateLimiter(
+    // Persistent across restarts and instances; falls back to in-memory
+    // per-instance counters when Storage is unavailable.
+    new StorageQuotaStore(),
+    configFromEnv(),
+  ),
 };
 
 function json(body: unknown, status = 200, extra: HeadersInit = {}): Response {
@@ -142,6 +147,10 @@ export async function handler(request: Request, deps: HandlerDeps = liveDeps): P
           return new Response(stream, { status: 200, headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json', [SCENE_CONTRACT_HEADER]: SCENE_CONTRACT_REVISION } });
         }
         const { status, body } = await interpretResult(deps.client(), job);
+        // Finished job frees its in-flight concurrency slot; TTL covers abandoned ones.
+        if (typeof job === 'string' && (status !== 202 || (body as { pending?: unknown })?.pending !== true)) {
+          await deps.limiter?.releaseJob(job);
+        }
         return json(body, status);
       } catch (error) {
         return failure(error);
@@ -162,14 +171,15 @@ export async function handler(request: Request, deps: HandlerDeps = liveDeps): P
     // Only accepted NEW jobs consume quota; fingerprint-resumed submissions
     // (resumed: true) skip record(). Polling GETs never reach the limiter.
     await deps.limiter?.gate(request);
+    const jobIdOf = (value: unknown) => (typeof (value as { jobId?: unknown })?.jobId === 'string' ? (value as { jobId: string }).jobId : undefined);
     if (deps.qwen?.enabled()) {
       parseInterpretInput(body);
       const accepted = await deps.qwen.start(body);
-      if (accepted.resumed !== true) await deps.limiter?.record(request);
+      if (accepted.resumed !== true) await deps.limiter?.record(request, jobIdOf(accepted));
       return json(accepted, 202);
     }
     const accepted = await startInterpret(deps.client(), body);
-    if (accepted.resumed !== true) await deps.limiter?.record(request);
+    if (accepted.resumed !== true) await deps.limiter?.record(request, jobIdOf(accepted));
     return json(accepted, 202);
   } catch (error) {
     return failure(error);
