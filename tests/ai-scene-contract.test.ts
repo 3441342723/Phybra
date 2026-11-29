@@ -95,7 +95,7 @@ describe('AI 场景契约与手动编辑器一致',()=>{
   it('提示词要求碰撞示意半径为正、两球沿接近方向分离、播放时长给数值（DEF-013）',()=>{
     for(const term of ['collisionRadius 必须是正的小示意值','间距不小于两半径之和','碰后播放时长'])expect(SYSTEM_PROMPT).toContain(term);
   });
-  it('附着 vel:null 归 0、mu_k:null 取 mu_s 并明示（DEF-047）',()=>{
+  it('附着 vel:null 归 0；mu_k:null 不抄 mu_s，滑动时要求补值（DEF-047）',()=>{
     const draft=collisionFieldDraft() as any;
     const sc=draft.scene;
     sc.supports=[{id:'s',name:'斜面',kind:'incline',a:{x:0,y:0},length:5,angleDeg:30}];
@@ -107,8 +107,24 @@ describe('AI 场景契约与手动编辑器一致',()=>{
     draft.stages=null;draft.known=[];draft.assumed=[];draft.unknown=[];draft.uncertain=[];
     const out=parseSceneDraft(draft) as any;
     expect(out.scene.bodies[0].vel).toEqual({x:0,y:0});
-    expect(out.scene.contacts[0].mu_k).toBe(0.4);
-    expect(out.warnings.some((w:string)=>w.includes('mu_k=mu_s'))).toBe(true);
+    expect(out.scene.contacts[0].mu_k).toBe(null);
+    expect(out.warnings.some((w:string)=>w.includes('mu_k=mu_s'))).toBe(false);
+    const result=solve(out.scene);
+    expect(result.ok).toBe(false);
+    if(!result.ok) expect(result.report.blockers.some((b)=>b.path==='contacts.c.mu_k')).toBe(true);
+  });
+  it('只判断静摩擦自锁时 mu_k 缺失不阻塞（DEF-047 对照）',()=>{
+    const draft=collisionFieldDraft() as any;
+    const sc=draft.scene;
+    sc.supports=[{id:'s',name:'斜面',kind:'incline',a:{x:0,y:0},length:5,angleDeg:30}];
+    sc.bodies=[{id:'b',kind:'block',name:'物块',attach:{support:'s',s:5},pos:null,vel:{x:null,y:null},mass:null,accel:null,charge:null,charged:false}];
+    sc.contacts=[{id:'c',body:'b',support:'s',mu_s:0.7,mu_k:null}];
+    sc.fields=[];sc.links=[];sc.gravity=10;
+    sc.asks=[{id:'a1',kind:'friction_state',t:null,x:null,y:null,v:null}];
+    sc.params=[];sc.bindings={};
+    draft.stages=null;draft.known=[];draft.assumed=[];draft.unknown=[];draft.uncertain=[];
+    const out=parseSceneDraft(draft) as any;
+    expect(out.scene.contacts[0].mu_k).toBe(null);
     expect(solve(out.scene).ok).toBe(true);
   });
   it('水平圆周忽略重力 g=0 允许，斜面 g=0 仍拒绝（DEF-046）',()=>{
@@ -200,31 +216,43 @@ describe('AI 场景契约与手动编辑器一致',()=>{
   it('提示词要求半空间多边形覆盖轨迹尺度或改用 global 场（DEF-034）',()=>{
     for(const term of ['范围必须覆盖预期轨迹的数倍尺度','禁止用百米量级多边形近似半空间'])expect(SYSTEM_PROMPT).toContain(term);
   });
-  it('unknown/known 无效路径在兼容模式剔除并明示，服务端严格模式拒绝（DEF-033）',()=>{
+  it('unknown/known 无效路径一律剔除并明示，不整份拒绝（DEF-033）',()=>{
     const draft=collisionFieldDraft() as any;
     draft.unknown.push({path:'bodies.A.vel.x_after',label:'碰后速度'});
-    const strictDraft = structuredClone(draft);
-    const out=parseSceneDraft(draft) as any;
+    const pruned:string[]=[];
+    const out=validateSceneDraft(draft,{onPrunedReference:(kind,path)=>pruned.push(`${kind}:${path}`)}) as any;
     expect(out.unknown.some((u:any)=>u.path==='bodies.A.vel.x_after')).toBe(false);
     expect(out.warnings.some((w:string)=>w.includes('待求标记'))).toBe(true);
+    expect(pruned).toContain('unknown:bodies.A.vel.x_after');
     draft.known.push({path:'bodies.A.vel.x_after',label:'x',value:'1'});
-    const out2=parseSceneDraft(draft) as any;
+    const pruned2:string[]=[];
+    const out2=validateSceneDraft(draft,{onPrunedReference:(kind,path)=>pruned2.push(`${kind}:${path}`)}) as any;
     expect(out2.known.some((k:any)=>k.path==='bodies.A.vel.x_after')).toBe(false);
     expect(out2.warnings.some((w:string)=>w.includes('无法定位的已知'))).toBe(true);
-    expect(()=>validateSceneDraft(strictDraft, { strictReferences: true })).toThrow(/draft 路径不存在/);
+    expect(pruned2).toContain('known:bodies.A.vel.x_after');
   });
-  it('不存在的 asks.<kind> 不应被伪造为有效溯源路径', () => {
+  it('不存在的 asks.<kind> 不算有效溯源路径，剔除并统计', () => {
     const draft = collisionFieldDraft() as any;
     draft.known.push({ path: 'asks.apex', label: '不存在的最高点问题', value: 'x' });
-    expect(() => validateSceneDraft(draft, { strictReferences: true })).toThrow(/draft 路径不存在/);
+    const pruned: string[] = [];
+    const out = validateSceneDraft(draft, { onPrunedReference: (kind, path) => pruned.push(`${kind}:${path}`) }) as any;
+    expect(out.known.some((k: any) => k.path === 'asks.apex')).toBe(false);
+    expect(pruned).toContain('known:asks.apex');
   });
-  it('严格模式拒绝路径形态的无效 uncertain 条目，但保留自然语言说明', () => {
+  it('路径形态的无效 uncertain 被剔除并统计，自然语言说明只转警告不外泄', () => {
     const draft = collisionFieldDraft() as any;
     draft.uncertain = ['bodies.A.vel.x_after'];
-    expect(() => validateSceneDraft(draft, { strictReferences: true })).toThrow(/draft 路径不存在/);
+    const pruned: string[] = [];
+    const out = validateSceneDraft(draft, { onPrunedReference: (kind, path) => pruned.push(`${kind}:${path}`) }) as any;
+    expect(out.uncertain).toEqual([]);
+    expect(pruned).toContain('uncertain:bodies.A.vel.x_after');
     const prose = collisionFieldDraft() as any;
     prose.uncertain = ['无法确认题图中的边界是否足够大'];
-    expect(() => validateSceneDraft(prose, { strictReferences: true })).not.toThrow();
+    const prosePruned: string[] = [];
+    const proseOut = validateSceneDraft(prose, { onPrunedReference: (kind, path) => prosePruned.push(`${kind}:${path}`) }) as any;
+    expect(proseOut.warnings.some((w: string) => w.includes('模型不确定性说明'))).toBe(true);
+    // 散文说明可能含题面文字，绝不能进入日志回调
+    expect(prosePruned).toEqual([]);
   });
   it('阶段内 ask/场路径漏写 stages 前缀时自动定位并重写（DEF-031）',()=>{
     const draft=collisionFieldDraft() as any;

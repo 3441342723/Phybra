@@ -109,9 +109,11 @@ describe('无效 AI 草稿的受控恢复', () => {
     expect(result.body.source).toEqual({ imageName: '题图.png' });
   });
 
-  it('修正失败日志只记录原因类别，不记录原题或错误路径中的模型原文', async () => {
+  it('草稿被拒时日志只记录原因类别，不记录原题或模型原文', async () => {
     const marker = 'PRIVATE-PROBLEM-PATH-MARKER';
-    const draft = collisionFieldDraft(); draft.known[0].path = marker;
+    const draft = collisionFieldDraft();
+    draft.scene.bodies[0].kind = 'sphere' as never;
+    draft.known[0].path = marker;
     const cloud = createVerificationCloud(draft);
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const { jobId } = await startInterpret(cloud, { text: '原题隐私文字' });
@@ -119,6 +121,39 @@ describe('无效 AI 草稿的受控恢复', () => {
     await expect(interpretResult(cloud, jobId)).rejects.toMatchObject({ code: 'ai_draft_invalid', status: 502 });
     const text = log.mock.calls.map(call => call.join(' ')).join('\n');
     expect(text).not.toContain(marker); expect(text).not.toContain('原题隐私文字');
+  });
+
+  it('仅溯源路径无效时不再整份拒绝，非路径文字也不进入日志', async () => {
+    const marker = 'PRIVATE-PROBLEM-PATH-MARKER';
+    const draft = collisionFieldDraft(); draft.known[0].path = marker;
+    const cloud = createVerificationCloud(draft);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { jobId } = await startInterpret(cloud, { text: '原题隐私文字' });
+    await interpretResult(cloud, jobId);
+    const result = await interpretResult(cloud, jobId);
+    expect(result.status).toBe(200);
+    const body = result.body as any;
+    expect(body.known.some((k: any) => k.path === marker)).toBe(false);
+    expect(body.warnings.some((w: string) => w.includes('无法定位的已知'))).toBe(true);
+    const text = log.mock.calls.map(call => call.join(' ')).join('\n');
+    expect(text).not.toContain(marker);
+    expect(text).not.toContain('原题隐私文字');
+    expect(text).not.toContain('draft_pruned_references');
+  });
+
+  it('路径形态的无效溯源被剔除并写入统计日志，不含 label/quote', async () => {
+    const draft = collisionFieldDraft(); draft.known[0].path = 'bodies.A.vel.x_after';
+    const cloud = createVerificationCloud(draft);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const { jobId } = await startInterpret(cloud, { text: '原题隐私文字' });
+    await interpretResult(cloud, jobId);
+    const result = await interpretResult(cloud, jobId);
+    expect(result.status).toBe(200);
+    const text = log.mock.calls.map(call => call.join(' ')).join('\n');
+    expect(text).toContain('draft_pruned_references');
+    expect(text).toContain('known:bodies.A.vel.x_after');
+    expect(text).not.toContain('quote');
+    expect(text).not.toContain('原题隐私文字');
   });
 
   it('超过云端请求上限时不截断题图或条件来强行修正', () => {

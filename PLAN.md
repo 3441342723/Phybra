@@ -84,8 +84,17 @@
 
 - [ ] **P4.1 密钥与访问控制**：AI 服务凭据仅配置在服务端；前端 `VITE_` 变量只保存公开地址，构建产物及浏览器请求不得出现服务密钥；为匿名公开调用设置服务端访问策略。站点保持 private 至 P4/P5 验证完成，P6 再公开且需站长单独授权；**匿名访客路径的验收项待公开后复验**，private 阶段仅能验证限流逻辑本身（用低阈值 env 覆盖触发），不得提前勾选。
 - [ ] **P4.2 输入与频率限制**：已加入 `functions/rate-limit.ts` 的最小间隔、单 IP/全局每日额度门控和 429 映射，Fixture 已覆盖；默认存储已替换为基于站点 Storage 的 `StorageQuotaStore`（跨实例持久、重启不清零、按天结算，storage 故障时回退进程内计数），并完成公开环境复验前，保持未勾选。待办：站点部署后用低阈值 env 复验 429/额度耗尽/恢复；公开后复验匿名访客路径。
+  - **private 站点低阈值复验已完成（2026-11-29，QoderCN 实测）**：`RATE_MIN_INTERVAL_MS=60000 / RATE_DAILY_PER_IP=2 / RATE_DAILY_GLOBAL=5 / RATE_MAX_CONCURRENT_PER_IP=2` 下，同 IP 紧邻第二次 POST → 429 `rate_limited`；受理 2 次后再次 POST → 429 `quota_exceeded`；被拒请求 59–110 ms 即返回，不触达模型；轮询 GET 与手动搭建/本地求解全程不受影响。**注意实际次数口径**：被 429 拒绝的请求不进 `record()`、不计数，因此 `quota_exceeded` 出现在第 4 次 POST 而非第 3 次。
+  - **恢复正常阈值已复验（2026-11-29）**：改回 10000/20/200/2 后，149 ms 内第二次 POST → 429 `rate_limited`；2 个在飞任务时第 3 次 POST → 429 `rate_limited`；当日累计 10+ 次受理无 `quota_exceeded`。
+  - **仍待完成**：日额度跨 UTC 日重置（恢复）验证；公开环境匿名访客路径复验（P6）。故保持未勾选。
 - [ ] **P4.3 额度记录与拒绝策略**：Function 已按环境变量配置额度并拒绝超额请求；额度已持久化到站点 Storage（`quota/<day>.json` 与 `quota/active.json`，含并发 jobId 登记与 TTL 释放）。仍待办：数据库版存储（prepare_site databaseAccess + migration，事务性计数）、并发上限的线上验证；sssgg123123415 于 2026-11-29 本地验证 fixture 71 项、npm test 492 项、typecheck/build 通过。
+  - **并发上限线上验证已完成（2026-11-29，QoderCN 实测）**：`quota/active.json` 随受理增长（2 B → 247 B/2 条 → 985 B/8 条），在飞数达 `RATE_MAX_CONCURRENT_PER_IP` 后同 IP 下一次 POST → 429 `rate_limited`（间隔已满足，故必为并发拒绝）；轮询到终稿后槽位释放（247 B → 124 B）；超过 `RATE_ACTIVE_TTL_MS` 的条目在下一次 `gate()` 时被剪除（985 B → 247 B），且 `activeCount()` 先剪后计，过期条目不会造成误拒。
+  - **DEF-P4-2（S2）已定位、已修复、已于 2026-11-29T08:03Z 发布到 private 站点（action `07ed4738…`，函数 `operation_id` 已更新）**：以错误结束的任务（`job_not_found` 404 / `ai_timeout` 504 / `ai_draft_invalid` 502）此前不释放在飞槽——`interpretResult()` 是抛 `InterpretError`，控制流跳过 `handler.ts` 的 `releaseJob`，槽位要等 15 分钟 TTL，期间该 IP 会被误判 429。线上已复现（job 以 502 终止后 `active.json` 仍留 1 条）。修复：抽出 `isTerminalResult()`，非流式路径改 `try/catch/finally` 释放，Qwen 流式路径的 `.then`/`.catch` 也释放且置于 `controller.close()` 之前（流关闭后 isolate 可能冻结）。同类隐患 OBS-P4-1（Qwen 分支从不释放）一并修复，但该通道未启用 `QWEN_API_KEY`，**无线上验证，待启用后复验**。
+  - **DEF-P4-2 线上验证范围（须如实引用，勿夸大）**：已线上验证并发上限拦截（2 个在飞时第 3 次 POST → 429 `rate_limited`）、终稿轮询后槽位释放（`active.json` 回到 2 B `{}`）、释放后通道恢复（新 POST → 202）、TTL 过期条目被剪除、`job_not_found` 404 与 `invalid_job` 400 两条抛错路径在新增 `finally` 后仍返回干净 JSON。**未线上验证**"任务以 502/504 终止时释放其自身槽位"这一核心场景——无法按需让云端模型产出非法草稿（本轮 3 个任务全部 200 终稿），该场景目前**只有本地测试证据**（fixture 与 `tests/qwen-stream-release.test.ts`），不得写成线上已验证；如需闭环，等自然出现一次 502/504 后立即核对 `active.json` 是否回落。
+  - **回归覆盖**：fixture 71 → **73** 项（新增"失败任务释放槽位"与"pending 轮询仍占用槽位"互为对照）；新增 `tests/qwen-stream-release.test.ts` 4 项（终稿释放 / 抛错释放 / pending 保留 / 释放先于 close）。当前本地基线：fixture 73 项、`pnpm test` **28 文件 / 496 项**、typecheck / build / `git diff --check` 均通过。
+  - **仍待完成**：数据库版存储（事务性计数）；DEF-P4-2 **错误终止路径**的线上验证（成功路径释放、并发上限拦截、TTL 剪除已线上验证）；Qwen 通道启用后的流式释放复验；日额度跨 UTC 日重置验证；`StorageQuotaStore` 读改写非事务的已知限制。故保持未勾选。
 - [ ] **P4.4 可观测与故障流程**：可通过平台 Analytics 和服务日志查看调用量、失败与额度情况；验证限流、超时和服务失败的用户提示及恢复流程，日志不泄露密钥。
+  - **OBS-P4-4（S3，2026-11-29 记录，本轮按 Codex 裁决不处理）**：限流拒绝不写任何输出日志，`gate()` 抛错后由 `failure()` 直接返回 429，计数值（ipCount/globalCount/ipActive）无处可查；且"间隔过短"与"并发超限"同为 `rate_limited`，事后无法区分。定位 DEF-P4-2 时只能靠 `quota/active.json` 的字节数反推在飞数量。建议后续在三条拒绝路径各加一条结构化事件（仅 `reason`/`ipHash`/计数值，不含题面）。
 
 **验收门槛**：通过 P5.5 故障与保护检查；没有服务端限额和密钥检查证据，不进入公开发布。
 
@@ -316,3 +325,16 @@
 - **F4**：custom-only 不支持场景跳过无关的重力正值和支撑长度阻塞；新增 `stiffness` 单位类型及 `N/m` 映射，明确它只保留弹簧参数单位，不代表支持弹簧求解。
 - **草稿引用加固**：服务端解释路径启用严格引用校验，无效 known/assumed/unknown 路径和路径形态的 uncertain 条目拒绝返回。
 - **本地验证**：`pnpm test` 27 文件 / 492 项、`pnpm run typecheck`、`pnpm run build`、`pnpm run test:function`、`git diff --check` 均通过；构建仅有主 JS chunk 体积警告。当前尚未部署，线上需按原报告题面重新验证 F1–F4。
+
+### 5.14 P4 限流上线、DEF-P4-2 与草稿契约调整（2026-11-29）
+
+本节**更新** §5.13 的两处结论（原文保留不改）：① F1–F4 已发布上线；② 严格引用校验的处理已从整题拒绝调整为**剔除无效溯源项 + warning**（见 DEF-049）。本节保留可复核摘要；操作级交接材料保存在本地 `自动化/`，不纳入远程仓库。
+
+- **发布记录**：action `4104af30-1314-44b1-95dc-bab8267b4311` 把 F1–F4 修复带上线；action `07ed4738-036c-4717-a41c-efea8194a3ea` 发布 DEF-P4-2 修复，函数 `operation_id` = `01a22654-9aa8-7004-9c7b-86a52c2599fa`，`published/committed: true`，站点仍 `private`。**注意**：函数-only 改动不改变前端 bundle 哈希（仍 `index-Cp2i2VkH.js`），判断函数是否更新只能看 `operation_id`。
+- **线上限流验证**：低阈值（60000/2/5/2）下 429 `rate_limited` 与 429 `quota_exceeded` 均触发，`quota_exceeded` 出现在**第 4 次** POST（被拒请求不进 `record()`，不计数）；恢复正常阈值（10000/20/200/2）后 149 ms 内第二次 POST 被拒、2 个在飞时第 3 次被拒、当日 10+ 次受理不超额；轮询 GET 与手动搭建/本地求解全程不受影响；`quota/active.json` 随受理增长并在终稿轮询后回落到 `{}`，TTL 过期条目在下一次 `gate()` 被剪除。
+- **DEF-P4-2（S2，已修已部署）**：以错误结束的任务（`job_not_found`/`ai_timeout`/`ai_draft_invalid`）此前不释放在飞并发槽——`interpretResult()` 抛 `InterpretError` 时控制流跳过 `releaseJob`，槽位要等 15 分钟 TTL，期间该 IP 被误判 429。修复：新增 `isTerminalResult()`，非流式路径改 `try/catch/finally`，Qwen 流式路径 `.then`/`.catch` 也释放且置于 `controller.close()` 之前（同类隐患 OBS-P4-1 一并修复）。**线上验证边界**：并发上限拦截、终稿释放、TTL 剪除、404/400 抛错路径响应均已线上实测；"任务以 502/504 终止时释放自身槽位"**仅有本地证据**（fixture + `tests/qwen-stream-release.test.ts`），因无法按需让模型产出非法草稿。
+- **DEF-049（T1，当前实现：剔除 + warning）**：`validateSceneDraft` 移除 `strictReferences`，无效 known/assumed/unknown/uncertain 路径一律剔除并写入 warnings，**不再整份拒绝成 502**；`scene` 本身非法（类型/绑定/引用/字段）仍严格拒绝。新增 `onPrunedReference` 回调，`interpret.ts` 与 `qwen.ts` 在成功出稿时打 `draft_pruned_references` 日志（`jobId` + `kind:path`，上限 20 条）。**日志安全**：回调受 `PATH_SHAPED` 正则守卫，只上报结构化路径；散文形态的 uncertain（可能含题面文字）与 known/assumed 的 `label`/`quote` 一律不进日志，fixture 有两条断言专门守住这点。动因：线上曾记录模型写错溯源路径导致整题失败；发生比例未在本轮独立统计。
+- **DEF-050（T2，当前实现：取消归一化）**：`draft-schema.ts` 删除 `fillMuK`，题面只给 μs 时 `mu_k` 保持 `null` 并应由模型列入 `unknown`；提示词规则 2 同步写明"mu_k 保持 null 并列入 unknown（物体确实滑动时本地求解器会要求补值）"。**安全性依据**：`src/solver/incline.ts:37` 在"物体将滑动且 mu_k 为 null"时已产生 `missing_required` 阻塞，因此取消归一化不会退化成无摩擦计算；只判断静摩擦自锁的题仍可直接求解（已加对照用例）。此条与 §5.12 的 DEF-047/048 记录相反，以本节为准。
+- **本地验证（DEF-P4-2 + DEF-049 + DEF-050 合计）**：`pnpm run test:function` **75 项** `FIXTURE: ALL PASSED`；`pnpm test` **28 文件 / 499 项**；`pnpm run typecheck`、`pnpm run build`、`git diff --check` 均通过。
+- **部署状态（重要）**：DEF-P4-2 **已上线**；**DEF-049 与 DEF-050 尚未部署**，线上仍是"无效溯源路径 → 502"与"mu_k 自动取 mu_s"的旧行为。需站长另行授权后发布。
+- **PLAN 勾选**：P4.1–P4.4 复选框全部保持 `[ ]`（`grep -c "^- \[x\] \*\*P4"` = 0）。未勾原因：站点仍 private、匿名访问路径待 P6、日额度跨 UTC 日重置未验证、P4.3 的 Storage 读改写非事务与数据库版仍待办。

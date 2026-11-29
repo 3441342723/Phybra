@@ -217,8 +217,9 @@ check('缺字段草稿被服务端拒绝', badFlow.draftResp?.status === 502 && 
 const badPath = structuredClone(VALID_DRAFT);
 badPath.known[0].path = 'supports.doesNotExist.length';
 const pathFlow = await flow(fakeClient(badPath), { text: '看图' });
-check('AI 草稿溯源路径不可解析时拒绝', pathFlow.draftResp?.status === 502
-  && pathFlow.draftJson?.error === 'ai_draft_invalid');
+check('AI 草稿溯源路径不可解析时剔除并警告，不整份拒绝', pathFlow.draftResp?.status === 200
+  && !pathFlow.draftJson?.known?.some((item: any) => item.path === 'supports.doesNotExist.length')
+  && pathFlow.draftJson?.warnings?.some((item: string) => item.includes('无法定位')));
 
 const prefixed = structuredClone(VALID_DRAFT);
 prefixed.scene.bindings = { 'scene.supports.s1.angleDeg': 'theta' };
@@ -403,6 +404,35 @@ check('限流：超过全局每日额度返回 429 quota_exceeded', globalCap.st
 const healthUnlimited = await handler(new Request('http://site/functions/v1/app?name=Physics'), limitedDeps);
 check('限流：健康检查不受限流影响', healthUnlimited.status === 200);
 
+// 失败任务（草稿非法 → 502）必须释放在飞并发槽，否则该 IP 会被 TTL 内的假 429 挡住
+const failDraft = structuredClone(VALID_DRAFT);
+failDraft.scene.bodies[0].kind = 'sphere';
+const failClock = { now: 4_000_000 };
+const failLimiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 0, dailyPerIp: 5, dailyGlobal: 10, maxConcurrentPerIp: 1, maxConcurrentGlobal: 10, activeTtlMs: 900_000 }, () => failClock.now);
+const failDeps = { ...depsFor(fakeClient(failDraft)), limiter: failLimiter };
+const failAccepted = await handler(postFrom('203.0.113.40', { text: '失败题面' }), failDeps);
+const failAcceptedJson = await failAccepted.json();
+const failPoll = await handler(resultGet(failAcceptedJson.jobId), failDeps);
+const failPollJson = await failPoll.json();
+const failRetry = await handler(postFrom('203.0.113.40', { text: '失败题面 2' }), failDeps);
+check('限流：草稿非法的失败任务释放在飞并发槽', failAccepted.status === 202 && failPoll.status === 502
+  && failPollJson.error === 'ai_draft_invalid' && failRetry.status === 202,
+  `accepted=${failAccepted.status} poll=${failPoll.status}/${String(failPollJson.error)} retry=${failRetry.status}`);
+
+// pending 轮询不得提前释放并发槽
+const holdClock = { now: 5_000_000 };
+const holdLimiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 0, dailyPerIp: 5, dailyGlobal: 10, maxConcurrentPerIp: 1, maxConcurrentGlobal: 10, activeTtlMs: 900_000 }, () => holdClock.now);
+const holdDeps = { ...depsFor(fakeClient(VALID_DRAFT, { noReply: true })), limiter: holdLimiter };
+const holdAccepted = await handler(postFrom('203.0.113.41', { text: '挂起题面' }), holdDeps);
+const holdAcceptedJson = await holdAccepted.json();
+const holdPoll = await handler(resultGet(holdAcceptedJson.jobId), holdDeps);
+const holdPollJson = await holdPoll.json();
+const holdBlocked = await handler(postFrom('203.0.113.41', { text: '挂起题面 2' }), holdDeps);
+const holdBlockedJson = await holdBlocked.json();
+check('限流：pending 轮询仍占用并发槽', holdAccepted.status === 202 && holdPoll.status === 202
+  && holdPollJson.pending === true && holdBlocked.status === 429 && holdBlockedJson.error === 'rate_limited',
+  `accepted=${holdAccepted.status} poll=${holdPoll.status} blocked=${holdBlocked.status}/${String(holdBlockedJson.error)}`);
+
 // fingerprint 续取不重复扣额度
 const resumeClock = { now: 3_000_000 };
 const resumeLimiter = new RateLimiter(new MemoryQuotaStore(), { minIntervalMs: 0, dailyPerIp: 5, dailyGlobal: 10, maxConcurrentPerIp: 2, maxConcurrentGlobal: 10, activeTtlMs: 900_000 }, () => resumeClock.now);
@@ -505,6 +535,8 @@ try {
   await flow(fakeClient(VALID_DRAFT), { text: `${MARKER} 斜面长 5 m`, imageBase64: PNG_1PX, imageName: '题图.png' });
   await flow(fakeClient(VALID_DRAFT, { noReply: true }), { text: MARKER });
   await flow(fakeClient('模型拒绝输出 JSON'), { text: MARKER });
+  // 溯源路径无效的草稿：应记录被剔除的结构化路径，且不带 label / quote / 题面
+  await flow(fakeClient(badPath), { text: `${MARKER} 斜面长 5 m` });
 } finally {
   console.log = originalLog;
 }
@@ -513,6 +545,9 @@ check('日志不含题面原文', captured.length > 0 && !logText.includes(MARKE
 check('日志不含题图 base64', !logText.includes(PNG_1PX.slice(0, 24)));
 check('日志不含凭据字段', !/QODER_PAT|Bearer |authorization/i.test(logText));
 check('日志不含模型原始输出', !logText.includes('斜面下滑') && !logText.includes('"scene"'));
+check('日志记录被剔除的溯源路径', logText.includes('draft_pruned_references')
+  && logText.includes('known:supports.doesNotExist.length'));
+check('剔除日志不含 label 与 quote', !logText.includes('斜面长') && !logText.includes('长 5 m'));
 check('日志保留安全诊断字段', logText.includes('interpret_start') && logText.includes('interpret_done')
   && logText.includes('sessionId') && logText.includes('jobId') && logText.includes('lastErrorCode'));
 
