@@ -349,7 +349,7 @@ try {
   await drag('.canvas-wrap svg', 60, 20);
   assert.deepEqual(await evaluate(saved), beforePan, '空白平移不改物理条件');
   await click('.toolbar-menu:nth-child(2) summary');
-  await clickText('抛体', '.toolbar-menu:nth-child(2)');
+  await clickText('小球', '.toolbar-menu:nth-child(2)'); // 抛体工具已并入小球+场（场区重构）
   await click('.canvas-wrap svg');
   await waitFor(`${saved}.bodies.length === 2`);
   await clickText('撤销', '.app-header');
