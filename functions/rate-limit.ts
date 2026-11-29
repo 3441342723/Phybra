@@ -71,7 +71,7 @@ export class MemoryQuotaStore implements QuotaStore {
     return { allowed: true, ipCount: ipCount + 1, globalCount: bucket.global };
   }
 
-  async activeCount(day: string, ipHash: string, at: number, ttlMs: number): Promise<ActiveCounters> {
+  async activeCount(_day: string, ipHash: string, at: number, ttlMs: number): Promise<ActiveCounters> {
     let ipActive = 0;
     let globalActive = 0;
     for (const [jobId, entry] of this.active) {
@@ -84,7 +84,7 @@ export class MemoryQuotaStore implements QuotaStore {
     return { ipActive, globalActive };
   }
 
-  async acquireActive(day: string, jobId: string, ipHash: string, at: number): Promise<void> {
+  async acquireActive(_day: string, jobId: string, ipHash: string, at: number): Promise<void> {
     this.active.set(jobId, { ipHash, startedAt: at });
   }
 
@@ -149,9 +149,9 @@ export class StorageQuotaStore implements QuotaStore {
     return this.adapter;
   }
 
-  private async withQuotaFile<T>(day: string, edit: (file: QuotaFile) => QuotaEdit<T>, fallback: () => T): Promise<T> {
+  private async withQuotaFile<T>(day: string, edit: (file: QuotaFile) => QuotaEdit<T>, fallback: (mem: MemoryQuotaStore) => Promise<T> | T): Promise<T> {
     const adapter = await this.adapterOrNull();
-    if (!adapter) return fallback();
+    if (!adapter) return fallback(this.mem);
     try {
       const raw = await adapter.get(quotaPath(day));
       const file: QuotaFile = raw && typeof raw === 'object' && typeof (raw as QuotaFile).global === 'number'
@@ -163,17 +163,17 @@ export class StorageQuotaStore implements QuotaStore {
       }
       return editOut.result;
     } catch {
-      return fallback();
+      return fallback(this.mem);
     }
   }
 
   async lastRequestAt(ipHash: string): Promise<number | null> {
     const at = this.clock();
     const day = new Date(at).toISOString().slice(0, 10);
-    return this.withQuotaFile(
+    return this.withQuotaFile<number | null>(
       day,
       (file) => ({ file: null, result: file.ips[ipHash]?.lastAt ?? null }),
-      () => this.mem.lastRequestAt(ipHash),
+      (mem) => mem.lastRequestAt(ipHash),
     );
   }
 
@@ -181,33 +181,32 @@ export class StorageQuotaStore implements QuotaStore {
     const at = this.clock();
     const today = new Date(at).toISOString().slice(0, 10);
     const dayToRead = day || today;
-    return this.withQuotaFile(
+    return this.withQuotaFile<QuotaCounters>(
       dayToRead,
       (file) => ({ file: null, result: { ipCount: file.ips[ipHash]?.count ?? 0, globalCount: file.global } }),
-      () => this.mem.counters(dayToRead, ipHash),
+      (mem) => mem.counters(dayToRead, ipHash),
     );
   }
 
   async consume(day: string, ipHash: string, at: number, limits: Pick<RateLimitConfig, 'dailyPerIp' | 'dailyGlobal'>) {
-    return this.withQuotaFile(
+    return this.withQuotaFile<{ allowed: boolean } & QuotaCounters>(
       day,
       (file) => {
         const count = file.ips[ipHash]?.count ?? 0;
         if (count + 1 > limits.dailyPerIp || file.global + 1 > limits.dailyGlobal) {
           return { file: null, result: { allowed: false, ipCount: count, globalCount: file.global } };
         }
-        const entry = file.ips[ipHash] ?? { count: 0, lastAt: 0 };
         file.ips[ipHash] = { count: count + 1, lastAt: at };
         file.global += 1;
         return { file, result: { allowed: true, ipCount: count + 1, globalCount: file.global } };
       },
-      () => this.mem.consume(day, ipHash, at, limits),
+      (mem) => mem.consume(day, ipHash, at, limits),
     );
   }
 
-  private async withActiveFile<T>(edit: (file: ActiveFile) => ActiveEdit<T>, fallback: () => T): Promise<T> {
+  private async withActiveFile<T>(edit: (file: ActiveFile) => ActiveEdit<T>, fallback: (mem: MemoryQuotaStore) => Promise<T> | T): Promise<T> {
     const adapter = await this.adapterOrNull();
-    if (!adapter) return fallback();
+    if (!adapter) return fallback(this.mem);
     try {
       const raw = await adapter.get(ACTIVE_PATH);
       const file: ActiveFile = raw && typeof raw === 'object' ? raw : {};
@@ -217,12 +216,12 @@ export class StorageQuotaStore implements QuotaStore {
       }
       return editOut.result;
     } catch {
-      return fallback();
+      return fallback(this.mem);
     }
   }
 
   async activeCount(day: string, ipHash: string, at: number, ttlMs: number): Promise<ActiveCounters> {
-    return this.withActiveFile(
+    return this.withActiveFile<ActiveCounters>(
       (file) => {
         let ipActive = 0;
         let globalActive = 0;
@@ -235,28 +234,28 @@ export class StorageQuotaStore implements QuotaStore {
         }
         return { file, result: { ipActive, globalActive } };
       },
-      () => this.mem.activeCount(day, ipHash, at, ttlMs),
+      (mem) => mem.activeCount(day, ipHash, at, ttlMs),
     );
   }
 
   async acquireActive(day: string, jobId: string, ipHash: string, at: number): Promise<void> {
-    await this.withActiveFile(
+    await this.withActiveFile<void>(
       (file) => {
         file[jobId] = { ipHash, startedAt: at };
-        return { file, result: undefined as void };
+        return { file, result: undefined };
       },
-      () => this.mem.acquireActive(day, jobId, ipHash, at),
+      (mem) => mem.acquireActive(day, jobId, ipHash, at),
     );
   }
 
   async releaseJob(jobId: string): Promise<void> {
-    await this.withActiveFile(
+    await this.withActiveFile<void>(
       (file) => {
         if (jobId in file) {
           delete file[jobId];
-          return { file, result: undefined as void };
+          return { file, result: undefined };
         }
-        return { file: null, result: undefined as void };
+        return { file: null, result: undefined };
       },
       () => this.mem.releaseJob(jobId),
     );

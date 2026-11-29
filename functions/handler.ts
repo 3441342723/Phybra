@@ -148,7 +148,7 @@ export async function handler(request: Request, deps: HandlerDeps = liveDeps): P
         }
         const { status, body } = await interpretResult(deps.client(), job);
         // Finished job frees its in-flight concurrency slot; TTL covers abandoned ones.
-        if (status !== 202 || (body as { pending?: unknown })?.pending !== true) {
+        if (typeof job === 'string' && (status !== 202 || (body as { pending?: unknown })?.pending !== true)) {
           await deps.limiter?.releaseJob(job);
         }
         return json(body, status);
