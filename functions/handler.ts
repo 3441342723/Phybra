@@ -66,6 +66,11 @@ function failure(error: unknown): Response {
   return json({ ok: false, error: 'service_unavailable', detail: `${name}${code ? `:${code}` : ''}` }, 503);
 }
 
+/** Pending/repairing polls keep the in-flight slot; anything else frees it. */
+function isTerminalResult(status: number, body: unknown): boolean {
+  return status !== 202 || (body as { pending?: unknown })?.pending !== true;
+}
+
 async function readJsonBody(request: Request): Promise<unknown> {
   if (!(request.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
     throw new InterpretError('unsupported_media_type', 415);
@@ -126,12 +131,18 @@ export async function handler(request: Request, deps: HandlerDeps = liveDeps): P
               const keepalive = setInterval(() => {
                 try { controller.enqueue(encoder.encode(' ')); } catch { clearInterval(keepalive); }
               }, 8000);
-              deps.qwen!.result(job).then(({ body }) => {
+              deps.qwen!.result(job).then(async ({ status, body }) => {
                 clearInterval(keepalive);
+                // Release before closing: the isolate can be frozen once the
+                // response stream ends, so a later await may never run.
+                if (typeof job === 'string' && isTerminalResult(status, body)) await deps.limiter?.releaseJob(job);
                 controller.enqueue(encoder.encode(JSON.stringify(body)));
                 controller.close();
-              }).catch((error) => {
+              }).catch(async (error) => {
                 clearInterval(keepalive);
+                // A thrown InterpretError is a terminal outcome too; without this
+                // the slot lingers until the TTL and falsely rejects this IP.
+                if (typeof job === 'string') await deps.limiter?.releaseJob(job);
                 const code = error instanceof InterpretError ? error.code : 'service_unavailable';
                 const diagnostic = error instanceof InterpretError && error.diagnostic ? { diagnostic: error.diagnostic } : {};
                 const upstreamStatus = (error as { upstreamStatus?: number })?.upstreamStatus;
@@ -146,12 +157,19 @@ export async function handler(request: Request, deps: HandlerDeps = liveDeps): P
           });
           return new Response(stream, { status: 200, headers: { 'Cache-Control': 'no-store', 'Content-Type': 'application/json', [SCENE_CONTRACT_HEADER]: SCENE_CONTRACT_REVISION } });
         }
-        const { status, body } = await interpretResult(deps.client(), job);
-        // Finished job frees its in-flight concurrency slot; TTL covers abandoned ones.
-        if (typeof job === 'string' && (status !== 202 || (body as { pending?: unknown })?.pending !== true)) {
-          await deps.limiter?.releaseJob(job);
+        let terminal = false;
+        try {
+          const { status, body } = await interpretResult(deps.client(), job);
+          terminal = isTerminalResult(status, body);
+          return json(body, status);
+        } catch (error) {
+          // job_not_found / ai_timeout / ai_draft_invalid are thrown, not returned.
+          // They are terminal as well, so the slot must be freed here too.
+          terminal = true;
+          return failure(error);
+        } finally {
+          if (terminal && typeof job === 'string') await deps.limiter?.releaseJob(job);
         }
-        return json(body, status);
       } catch (error) {
         return failure(error);
       }

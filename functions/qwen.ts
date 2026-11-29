@@ -2,6 +2,7 @@ import { SYSTEM_PROMPT } from './scene-prompt.ts';
 import { SCENE_CONTRACT_REVISION } from './scene-contract.ts';
 import { APP_SCOPE, InterpretError, extractDraft, messageContent, parseInterpretInput, type InterpretInput } from './interpret.ts';
 import { draftDiagnostic, repairContent } from './draft-repair.ts';
+import type { DraftPrunedKind } from './draft-schema.ts';
 
 // Owner-provided OpenAI-compatible endpoint. The key is a Sites Secret read only
 // here in the Function runtime; it never reaches the browser or the prompt.
@@ -199,6 +200,15 @@ export function createQwenProvider({
     return { ok: true, jobId, resumed: false };
   }
 
+  /** Dropped evidence rows are not fatal, but keep them measurable. Paths only:
+   *  labels and quotes can carry problem text and must never reach the log. */
+  function extractLogged(reply: string, source: Record<string, unknown>, jobId: string) {
+    const paths: string[] = [];
+    const draft = extractDraft(reply, source, (kind: DraftPrunedKind, path: string) => paths.push(`${kind}:${path}`));
+    if (paths.length) log('draft_pruned_references', { jobId, count: paths.length, paths: paths.slice(0, 20) });
+    return draft;
+  }
+
   function failureResult(error: InterpretError): StoredResult {
     return { state: 'failed', code: error.code, status: error.status,
       ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}),
@@ -239,7 +249,7 @@ export function createQwenProvider({
         return settleCallError(jobId, intent, error, 'repairAttempts');
       }
       try {
-        const draft = extractDraft(reply, source);
+        const draft = extractLogged(reply, source, jobId);
         const body = { ...draft, warnings: [...(draft.warnings as string[]), 'AI 草稿已自动修正一次格式，请核对题目条件后应用。'] };
         await putJson(resultPath(jobId), { state: 'done', draft: body });
         return { status: 200, body };
@@ -260,7 +270,7 @@ export function createQwenProvider({
       return settleCallError(jobId, intent, error, 'attempts');
     }
     try {
-      const draft = extractDraft(reply, source);
+      const draft = extractLogged(reply, source, jobId);
       await putJson(resultPath(jobId), { state: 'done', draft });
       log('qwen_result', { jobId });
       return { status: 200, body: draft };
