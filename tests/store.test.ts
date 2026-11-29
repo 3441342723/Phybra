@@ -9,6 +9,12 @@ function base(): Store {
   return initStore(inclineExample());
 }
 
+function r_of(st: Store) {
+  const r = solve(st.present);
+  if (!r.ok) throw new Error('示例不可解');
+  return r.solution;
+}
+
 function anglePath(store: Store): string {
   return Object.keys(store.present.bindings).find((p) => p.endsWith('angleDeg'))!;
 }
@@ -152,5 +158,84 @@ describe('编辑 / 播放 / 视图状态分离', () => {
     const fitted=fitPlaybackCamera(cam,points,layout,1200,800);
     expect(fitted.scale).toBeLessThan(1);
     expect(fitted.scale).toBeGreaterThan(0.02);
+  });
+});
+
+describe('BUG-04 · 状态/撤销/保存恢复边界', () => {
+  it('播放中编辑 → 播放重置；载入场景 → 历史清空', () => {
+    let st = base();
+    st = reducer(st, { type: 'formalResult', rev: st.present.rev, result: { solution: r_of(st), report: null } });
+    st = reducer(st, { type: 'play' });
+    expect(st.playback.mode).toBe('playing');
+    st = reducer(st, { type: 'apply', scene: { ...st.present, gravity: 9, rev: st.present.rev + 1 } });
+    expect(st.playback).toEqual({ mode: 'idle', t: 0 });
+    st = reducer(st, { type: 'play' });
+    st = reducer(st, { type: 'load', scene: inclineExample() });
+    expect(st.playback.mode).toBe('idle');
+    expect(st.past.length).toBe(0);
+  });
+
+  it('迟到预览与迟到正式结果（rev 不匹配）被忽略', () => {
+    let st = base();
+    const formal = { solution: r_of(st), report: null };
+    const stale = st.present.rev + 5;
+    st = reducer(st, { type: 'formalResult', rev: stale, result: formal });
+    expect(st.formal.forRev).not.toBe(stale);
+    st = reducer(st, { type: 'previewResult', rev: stale, result: { solution: r_of(st), report: null } });
+    expect(st.preview.status).toBe('none');
+  });
+
+  it('撤销后重新编辑 → 重做分支清空', () => {
+    let st = base();
+    const original = st.present;
+    st = reducer(st, { type: 'apply', scene: { ...st.present, gravity: 9, rev: st.present.rev + 1 } });
+    st = reducer(st, { type: 'undo' });
+    expect(st.present).toBe(original);
+    st = reducer(st, { type: 'apply', scene: { ...st.present, gravity: 8, rev: st.present.rev + 1 } });
+    expect(st.future.length).toBe(0);
+    expect(reducer(st, { type: 'redo' }).present).toBe(st.present);
+  });
+
+  it('存储不可用：保存/读取抛异常不影响调用方', async () => {
+    const throwing = {
+      getItem: () => { throw new Error('quota'); },
+      setItem: () => { throw new Error('quota'); },
+      removeItem: () => {}, clear: () => {}, key: () => null, length: 0,
+    };
+    const original = (globalThis as any).localStorage;
+    (globalThis as any).localStorage = throwing;
+    try {
+      const { loadScene, saveScene, loadCamera } = await import('../src/state/persist');
+      expect(() => saveScene(inclineExample())).not.toThrow();
+      expect(loadScene()).toBeNull();
+      expect(loadCamera()).toBeNull();
+    } finally {
+      (globalThis as any).localStorage = original;
+    }
+  });
+
+  it('视图数据损坏 → 返回 null 并回退默认', async () => {
+    const { loadCamera, loadSnap } = await import('../src/state/persist');
+    const fake = (stored: string) => ({ getItem: () => stored, setItem: () => {}, removeItem: () => {}, clear: () => {}, key: () => null, length: 1 });
+    const original = (globalThis as any).localStorage;
+    try {
+      (globalThis as any).localStorage = fake('{"scale":"x","ox":0,"oy":0}');
+      expect(loadCamera()).toBeNull();
+      (globalThis as any).localStorage = fake('{"scale":0,"ox":0,"oy":0}');
+      expect(loadCamera()).toBeNull();
+      (globalThis as any).localStorage = fake('{"enabled":"yes","step":1}');
+      expect(loadSnap()).toBeNull();
+      void 0;
+    } finally {
+      (globalThis as any).localStorage = original;
+    }
+  });
+
+  it('导出 → 导入保持模型等价', async () => {
+    const { readSceneFile } = await import('../src/state/persist');
+    const scene = inclineExample();
+    const file = new File([JSON.stringify(scene, null, 2)], 'scene.json', { type: 'application/json' });
+    const imported = await readSceneFile(file);
+    expect(imported).toEqual(scene);
   });
 });

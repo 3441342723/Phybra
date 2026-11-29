@@ -1,4 +1,5 @@
 import type { Ask, CheckReport, Scene } from './types';
+import { getAt } from './paths';
 
 const ASK_LABEL: Record<string, string> = {
   at_time: '指定时刻的状态', at_height: '到达指定高度的时刻', at_position: '到达指定位置的时刻',
@@ -36,6 +37,58 @@ export function validateScene(scene: Scene): CheckReport {
 
   if (scene.bodies.length === 0) push('missing_required', 'bodies', '场景为空：请添加一个物体，或使用 AI 建模');
   if (scene.bodies.length > 1 && !(scene.bodies.length === 2 && scene.bodies.every(b=>b.kind==='ball'))) push('unsupported_combo', 'bodies', '多物体目前支持两个小球的光滑碰撞。');
+
+  // 数据完整性（BUG-01）：重复 ID、悬空引用、绑定路径/参数、非有限数值。
+  // 目标是"明确阻止求解"，而不是抛异常或静默算出 NaN。
+  const checkIds = (items: { id: string }[], kind: string) => {
+    const seen = new Set<string>();
+    for (const item of items) {
+      if (seen.has(item.id)) push('constraint_conflict', `${kind}.${item.id}`, `存在重复的 ${kind} ID：${item.id}`);
+      seen.add(item.id);
+    }
+    return seen;
+  };
+  const bodyIds = checkIds(scene.bodies, 'bodies');
+  const supportIds = checkIds(scene.supports, 'supports');
+  checkIds(scene.contacts, 'contacts');
+  checkIds(scene.asks, 'asks');
+  const paramNames = new Set<string>();
+  const seenParamNames = new Set<string>();
+  for (const p of scene.params) {
+    if (seenParamNames.has(p.name)) push('constraint_conflict', `params.${p.name}`, `存在重名参数：${p.name}`);
+    seenParamNames.add(p.name);
+    paramNames.add(p.name);
+  }
+  for (const contact of scene.contacts) {
+    if (!bodyIds.has(contact.body)) push('constraint_conflict', `contacts.${contact.id}.body`, '接触引用的物体不存在');
+    if (!supportIds.has(contact.support)) push('constraint_conflict', `contacts.${contact.id}.support`, '接触引用的支撑面不存在');
+  }
+  for (const link of scene.links ?? []) {
+    if (link.bodyId && !bodyIds.has(link.bodyId)) push('constraint_conflict', `links.${link.id}.bodyId`, '绳杆引用的小球不存在');
+  }
+  for (const [path, name] of Object.entries(scene.bindings ?? {})) {
+    if (getAt(scene, path) === undefined) push('constraint_conflict', `bindings.${path}`, '绑定路径无法解析');
+    if (typeof name === 'string' && name && !paramNames.has(name)) {
+      push('constraint_conflict', `bindings.${path}`, `绑定的参数「${name}」不存在`);
+    }
+  }
+  const checkFinite = (value: unknown, path: string) => {
+    if (typeof value === 'number' && !Number.isFinite(value)) {
+      push('constraint_conflict', path, '数值必须为有限数（不接受 NaN 或 Infinity）');
+    }
+  };
+  for (const body of scene.bodies) {
+    for (const [key, value] of Object.entries(body.pos ?? {})) checkFinite(value, `bodies.${body.id}.pos.${key}`);
+    for (const [key, value] of Object.entries(body.vel ?? {})) checkFinite(value, `bodies.${body.id}.vel.${key}`);
+    checkFinite(body.mass, `bodies.${body.id}.mass`);
+    checkFinite(body.accel, `bodies.${body.id}.accel`);
+    checkFinite(body.charge, `bodies.${body.id}.charge`);
+    checkFinite((body as { radius?: unknown }).radius, `bodies.${body.id}.radius`);
+  }
+  for (const sup of scene.supports) {
+    checkFinite(sup.length, `supports.${sup.id}.length`);
+    checkFinite(sup.angleDeg, `supports.${sup.id}.angleDeg`);
+  }
   // A custom-only scene is intentionally preserved for an unsupported topic
   // (for example a spring). Do not add unrelated gravity blockers that would
   // make it look as if the user had supplied an invalid physical value.
