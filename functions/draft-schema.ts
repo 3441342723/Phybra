@@ -345,13 +345,23 @@ function prunePlates(sceneValue: unknown): string[] {
 }
 
 /** Returns the validated draft so the caller can forward exactly what was checked. */
+export type DraftPrunedKind = 'known' | 'assumed' | 'unknown' | 'uncertain';
+
 export type DraftValidationOptions = {
-  /** Reject unresolved evidence/unknown paths instead of pruning them. */
-  strictReferences?: boolean;
+  /**
+   * Called for each dropped evidence/unknown entry whose path cannot be resolved.
+   * Only structural paths are reported, never prose, so callers can log safely.
+   */
+  onPrunedReference?: (kind: DraftPrunedKind, path: string) => void;
 };
 
+/** Guards log output: a model could put free text where a path belongs. */
+const PATH_SHAPED = /^(?:scene\.)?(?:bodies|supports|contacts|asks|params|fields|links|stages)\./;
+
 export function validateSceneDraft(value: unknown, options: DraftValidationOptions = {}): Record<string, unknown> {
-  const strictReferences = options.strictReferences === true;
+  const reportPruned = (kind: DraftPrunedKind, path: string) => {
+    if (PATH_SHAPED.test(path)) options.onPrunedReference?.(kind, path);
+  };
   const v = asObject(value, 'draft');
   const source = asObject(v.source, 'draft.source');
   if (source.rawText !== undefined) asString(source.rawText, 'draft.source.rawText');
@@ -388,27 +398,9 @@ export function validateSceneDraft(value: unknown, options: DraftValidationOptio
     const warnings = Array.isArray(v.warnings) ? v.warnings : (v.warnings = []);
     warnings.push('全局重力场已迁移为场景重力加速度数值（支撑面题型口径）。');
   }
-  // 题面只给静摩擦因数时模型常留 mu_k:null；滑动求解需要 mu_k，取 mu_s 近似并明示。
-  const fillMuK = (sceneValue: unknown): number => {
-    if (sceneValue === null || typeof sceneValue !== 'object' || Array.isArray(sceneValue)) return 0;
-    const sc = sceneValue as Record<string, unknown>;
-    let n = 0;
-    for (const c of Array.isArray(sc.contacts) ? sc.contacts : []) {
-      if (c && typeof c === 'object') {
-        const row = c as Record<string, unknown>;
-        if ((row.mu_k === null || row.mu_k === undefined) && typeof row.mu_s === 'number') {
-          row.mu_k = row.mu_s;
-          n += 1;
-        }
-      }
-    }
-    return n;
-  };
-  const muFilled = [fillMuK(v.scene), ...(Array.isArray(v.stages) ? v.stages.map((s: any) => fillMuK(s?.scene)) : [])].reduce((a, b) => a + b, 0);
-  if (muFilled) {
-    const warnings = Array.isArray(v.warnings) ? v.warnings : (v.warnings = []);
-    warnings.push(`题面未给动摩擦因数，已按 mu_k=mu_s 近似（${muFilled} 处），请核对。`);
-  }
+  // mu_k stays null when the problem only gives mu_s: the incline solver already
+  // blocks with a missing-value report exactly when the body would slide, so
+  // filling mu_k from mu_s here would silently invent a friction assumption.
   if (dropped.length) {
     const warnings = Array.isArray(v.warnings) ? v.warnings : (v.warnings = []);
     warnings.push(`已忽略 ${dropped.length} 条无效参数绑定（${dropped.slice(0, 3).join('、')}${dropped.length > 3 ? ' 等' : ''}），物理条件与数值不受影响。`);
@@ -463,17 +455,17 @@ export function validateSceneDraft(value: unknown, options: DraftValidationOptio
     if (row.basis !== undefined && row.basis !== null) asString(row.basis, `${path}.basis`);
     return row;
   });
-  // AI 服务使用严格引用模式，避免模型把无法定位的依据伪装成已知量。
-  // 历史本地草稿仍可使用兼容模式：剔除无效展示行并留下警告。
-  const keepRow = (row: Record<string, unknown>, kind: string) => {
+  // 溯源行是展示性 metadata：路径无法定位时剔除并明示，物理量一律以 scene 为准。
+  // 整份草稿不因依据标注写错而失败，避免把可用结果拒成 502。
+  const keepRow = (row: Record<string, unknown>, label: string, kind: DraftPrunedKind) => {
     if (validPath(row.path as string)) return true;
-    if (strictReferences) fail(`draft 路径不存在：${row.path}`);
+    reportPruned(kind, row.path as string);
     const warnings = Array.isArray(v.warnings) ? v.warnings : (v.warnings = []);
-    warnings.push(`已忽略无法定位的${kind}条目：${row.path}（${row.label ?? ''} ${row.quote ?? ''}）。`);
+    warnings.push(`已忽略无法定位的${label}条目：${row.path}（${row.label ?? ''} ${row.quote ?? ''}）。`);
     return false;
   };
-  const known = knownAll.filter((row) => keepRow(row, '已知'));
-  const assumed = assumedAll.filter((row) => keepRow(row, '假设'));
+  const known = knownAll.filter((row) => keepRow(row, '已知', 'known'));
+  const assumed = assumedAll.filter((row) => keepRow(row, '假设', 'assumed'));
   v.known = known;
   v.assumed = assumed;
   const unknownAll = asArray(v.unknown, 'draft.unknown').map((item, index) => {
@@ -487,7 +479,7 @@ export function validateSceneDraft(value: unknown, options: DraftValidationOptio
   // 待求问题已由 asks 逐字保留，这些冗余标记剔除并明示，不丢题面条件。
   const unknown = unknownAll.filter((row) => {
     if (validPath(row.path as string)) return true;
-    if (strictReferences) fail(`draft 路径不存在：${row.path}`);
+    reportPruned('unknown', row.path as string);
     const warnings = Array.isArray(v.warnings) ? v.warnings : (v.warnings = []);
     warnings.push(`已忽略无法定位的待求标记：${row.path}（待求问题以 asks 为准）。`);
     return false;
@@ -500,12 +492,9 @@ export function validateSceneDraft(value: unknown, options: DraftValidationOptio
     try { path = normalizeScenePath(entry); } catch { path = entry; }
     path = fixPath(path);
     if (validPath(path)) { uncertain.push(path); continue; }
-    // Keep prose uncertainty notes, but reject path-shaped references in the
-    // AI service so a misspelled field cannot silently pass as commentary.
-    if (strictReferences && /^(?:scene\.)?(?:bodies|supports|contacts|asks|params|fields|links|stages)\./.test(entry)) {
-      fail(`draft 路径不存在：${entry}`);
-    }
-    // Prose uncertainty notes are preserved as warnings instead of rejecting the draft.
+    // Prose uncertainty notes are preserved as warnings instead of rejecting the
+    // draft; path-shaped ones are reported so a misspelled field stays visible.
+    reportPruned('uncertain', path);
     const warnings = Array.isArray(v.warnings) ? v.warnings : (v.warnings = []);
     warnings.push(`模型不确定性说明（非路径，已转入警告）：${entry}`);
   }

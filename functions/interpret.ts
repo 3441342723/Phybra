@@ -1,5 +1,5 @@
 import { SYSTEM_PROMPT, SCENE_CONTRACT_REVISION } from './scene-prompt.ts';
-import { validateSceneDraft, DraftContractError } from './draft-schema.ts';
+import { validateSceneDraft, DraftContractError, type DraftPrunedKind } from './draft-schema.ts';
 import { draftDiagnostic, repairContent, unfinishedJson, type DraftDiagnostic } from './draft-repair.ts';
 
 // Trusted server-only configuration. The origin is copied from the Sites runtime
@@ -169,7 +169,11 @@ function stripToFences(text: string): string {
   return (fenced ? fenced[1] : trimmed).trim();
 }
 
-export function extractDraft(text: string, source: Record<string, unknown>): Record<string, unknown> {
+export function extractDraft(
+  text: string,
+  source: Record<string, unknown>,
+  onPrunedReference?: (kind: DraftPrunedKind, path: string) => void,
+): Record<string, unknown> {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stripToFences(text));
@@ -181,7 +185,7 @@ export function extractDraft(text: string, source: Record<string, unknown>): Rec
     ? { ...parsed as Record<string, unknown>, source }
     : parsed;
   try {
-    return validateSceneDraft(candidate, { strictReferences: true });
+    return validateSceneDraft(candidate, { onPrunedReference });
   } catch (error) {
     const reason = error instanceof DraftContractError ? error.message.slice(0, 160) : 'unknown';
     throw new InterpretError('ai_draft_invalid', 502, reason, draftDiagnostic('ai_draft_invalid', reason));
@@ -389,9 +393,17 @@ async function readJobResult(client: CloudClient, jobId: string, allowRepair: bo
   }
 
   let lastFailure: InterpretError | null = null;
+  // Dropped evidence rows are not fatal, but they must stay measurable: log the
+  // structural paths only, never labels or quotes, which can carry problem text.
+  const extractLogged = (text: string) => {
+    const paths: string[] = [];
+    const draft = extractDraft(text, source, (kind: DraftPrunedKind, path: string) => paths.push(`${kind}:${path}`));
+    if (paths.length) log('draft_pruned_references', { jobId, count: paths.length, paths: paths.slice(0, 20) });
+    return draft;
+  };
   for (let index = texts.length - 1; index >= 0; index -= 1) {
     try {
-      const draft = extractDraft(texts[index], source);
+      const draft = extractLogged(texts[index]);
       log('interpret_done', { jobId, sessionId: session.id });
       return { status: 200, body: draft };
     } catch (error) {
@@ -401,7 +413,7 @@ async function readJobResult(client: CloudClient, jobId: string, allowRepair: bo
   // A streamed answer can be split across several agent.message events.
   if (texts.length > 1) {
     try {
-      const draft = extractDraft(texts.join(''), source);
+      const draft = extractLogged(texts.join(''));
       log('interpret_done', { jobId, sessionId: session.id });
       return { status: 200, body: draft };
     } catch (error) {
