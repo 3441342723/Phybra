@@ -151,6 +151,7 @@ export function reducer(state: Store, action: Action): Store {
         preview: { status: action.result.solution ? 'ready' : action.result.report ? 'stale' : 'none', solution: action.result.solution, report: action.result.report, forRev: action.rev },
       };
     case 'formalResult':
+      if (action.rev !== state.present.rev) return state;
       return {
         ...state,
         formal: { status: action.result.solution ? 'ready' : 'stale', solution: action.result.solution, report: action.result.report, forRev: action.rev },
