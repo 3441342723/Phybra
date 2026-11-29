@@ -152,6 +152,11 @@ export const multiTrackTemplate: Template = {
         { id: 'rest_t', label: '速度为零的时刻', value: restEvent.t, unit: 's' },
         { id: 'rest_x', label: '速度为零时的位置 x', value: st.x, unit: 'm', note: `沿轨位置 s=${fmt(restEvent.s)} m` },
       );
+    } else if (scene.asks.some((a) => a.kind === 'rest')) {
+      answers.push({
+        id: 'rest_t', label: '速度为零的时刻', value: null, unit: 's',
+        note: '运动过程中速度未为零（持续加速或先到达端点），该待求与运动矛盾',
+      });
     }
 
     const flags = new Set<'multi'>();
